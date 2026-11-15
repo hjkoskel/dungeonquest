@@ -71,6 +71,34 @@ with `dqgui -fonts DIR` / `dqsim -font FILE`; per-face size tweaks are in
 `cmd/dqgui/font.go` (`sizeBoost`). Missing files fall back to the built-in
 fonts.
 
+## Isometric game (raylib, textured)
+
+```sh
+go run ./cmd/isometricgame                     # main menu (same menus/campaign as dqgui)
+go run ./cmd/isometricgame -quick -seed 42     # one quest
+go run ./cmd/isometricgame -regen              # rewrite all placeholder textures
+go run ./cmd/isometricgame -quick -exec "auto;auto;roll" -rot 1 -zargon-view -shot iso.png   # smoke test
+```
+
+Same rule engine, controller (`ctrl`) and screens (`ui`) as `dqgui`; only the board is drawn
+isometrically: textured floors, wall slabs, rock blocks and doors, upright figures with health
+bars, torch light carried by every hero (blocked by walls and closed doors, smooth per-corner
+shading), walls in front of the heroes / mouse turn see-through, figures walk square by square.
+
+Extra keys: **Q/W** turn the view 90°, **H** low (cut-away) walls, **L** lighting on/off,
+**C/F** centre on the active hero; right- or middle-drag pans, wheel zooms. Clicking a figure's
+sprite targets its square. Everything else is as in `dqgui`.
+
+**Textures** live in `assets/iso/` (flag `-assets`). Missing files are generated as placeholders
+at start, existing files are kept, so any of them can be replaced by real artwork with the same
+name (sizes are free): surfaces (`floor_*` span 2×2 squares, `wall_*`, `rock_*`, door leaves)
+are mapped onto the iso geometry and repeat; decals (`stairs`, `trap_*`, `rubble`, `exit_mark`,
+`shadow`, `ring`, `hl_*`) are mapped onto one floor diamond; sprites (`hero_*`, `monster_*`,
+`chest*`, `loot`, `boss_crown`, `artifact`) stand upright at 1:1 pixel size with their bottom
+centre on the square. The code is in `cmd/isometricgame`: `iso.go` projection/rotation,
+`scene.go` game state → sorted textured quads (pure data, unit tested), `draw.go` rlgl quads,
+`light.go`, `anim.go`, `assets.go` placeholder generator, `hud.go`/`menu.go` panels.
+
 ## Command line tools
 
 ```sh
@@ -98,6 +126,7 @@ go run ./cmd/dqsim -seed 1 -n 200      # outcome statistics (use this after tuni
 | `campaign` | campaign state: party, quest progression, recruiting, save/load |
 | `ui` | menu screens as data (labels/buttons in columns) and the screen flow |
 | `cmd/dqgui` | raylib front end (draws `render` scenes and `ui` views, forwards input) |
+| `cmd/isometricgame` | textured isometric raylib front end (own scene builder, same `ctrl`/`ui`) |
 
 ## Tuning: where values are adjusted
 

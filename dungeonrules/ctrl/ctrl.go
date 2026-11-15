@@ -349,7 +349,7 @@ func (c *Controller) moveTo(p Pos) error {
 		c.Msg = "No movement left this turn."
 		return nil
 	}
-	path := c.PathTo(p)
+	path, door := c.plan(p)
 	if path == nil {
 		c.Msg = "No known way there."
 		return nil
@@ -363,30 +363,144 @@ func (c *Controller) moveTo(p Pos) error {
 		c.Msg = fmt.Sprintf("Too far: %d squares, %d left.", len(path), g.Turn.MoveLeft)
 		return nil
 	}
-	a := c.heroAction(rules.ActMove)
-	a.Path = path
-	return c.apply(a)
+	h := g.CurrentHero()
+	// Each round walks over known squares; a click into the unexplored
+	// area ends at a known door, which is opened, and the route is planned
+	// again with what the door revealed.
+	for round := 0; ; round++ {
+		if ok, err := c.walk(h, path); err != nil || !ok {
+			return err
+		}
+		if door < 0 {
+			return nil
+		}
+		a := c.heroAction(rules.ActOpenDoor)
+		a.Target = door
+		if err := c.apply(a); err != nil {
+			return err
+		}
+		if round >= 8 || g.Turn.Move != rules.MoveInProgress || g.Turn.MoveLeft == 0 || g.CurrentHero() != h {
+			return nil
+		}
+		path, door = c.plan(p)
+		if path == nil || len(path) > g.Turn.MoveLeft {
+			return nil // the door is open; the rest is up to the player
+		}
+	}
 }
 
-// PathTo finds the active hero's route to p over known squares, avoiding
-// known traps if possible (otherwise jumping them).
+// walk moves h along a path over known squares, opening known closed doors
+// on the way (a free action). ok is false when the hero was stopped (a
+// monster, a trap, a blocked doorway or the end of the turn).
+func (c *Controller) walk(h *rules.Hero, path []Pos) (bool, error) {
+	g := c.G
+	for len(path) > 0 {
+		door, i := -1, len(path)
+		prev := h.Pos
+		for k, q := range path {
+			if di := g.Dungeon.DoorBetween(prev, q); di >= 0 && !g.Doors[di].Open {
+				door, i = di, k
+				break
+			}
+			prev = q
+		}
+		if i > 0 {
+			a := c.heroAction(rules.ActMove)
+			a.Path = path[:i]
+			if err := c.apply(a); err != nil {
+				return false, err
+			}
+			if h.Pos != path[i-1] || g.CurrentHero() != h {
+				return false, nil
+			}
+		}
+		if door < 0 {
+			return true, nil
+		}
+		a := c.heroAction(rules.ActOpenDoor)
+		a.Target = door
+		if err := c.apply(a); err != nil {
+			return false, err
+		}
+		path = path[i:]
+		if g.Turn.Move != rules.MoveInProgress || g.Turn.MoveLeft == 0 {
+			return false, nil
+		}
+		if m := g.MonsterAt(path[0]); m != nil && m.Revealed {
+			c.Msg = fmt.Sprintf("A %s blocks the doorway.", m.Type)
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// plan returns the route for a click on p. For an explored square it is
+// PathTo(p) and door is -1. For an unexplored square it is the route to the
+// front of the known, closed door that leads into the unexplored area
+// nearest to p, and door is that door's id (to be opened on arrival). Only
+// what the heroes know is used: explored squares and known doors, so a
+// click never reveals the hidden layout, secret doors or chests.
+func (c *Controller) plan(p Pos) ([]Pos, int) {
+	g := c.G
+	h := g.CurrentHero()
+	d := g.Dungeon
+	if h == nil || !d.In(p) {
+		return nil, -1
+	}
+	if g.Revealed[d.Idx(p)] || h.Effects.PassRock {
+		return c.PathTo(p), -1
+	}
+	var best []Pos
+	bestDoor, bestDist := -1, 0
+	for di, dr := range d.Doors {
+		if g.Doors[di].Open || !g.DoorKnown(di) {
+			continue
+		}
+		front, behind := dr.A, dr.B
+		if !g.Revealed[d.Idx(front)] {
+			front, behind = behind, front
+		}
+		if !g.Revealed[d.Idx(front)] || g.Revealed[d.Idx(behind)] {
+			continue
+		}
+		path := []Pos{}
+		if front != h.Pos {
+			if path = c.PathTo(front); path == nil {
+				continue
+			}
+		}
+		dx, dy := behind.X-p.X, behind.Y-p.Y
+		dist := dx*dx + dy*dy
+		if bestDoor < 0 || dist < bestDist || (dist == bestDist && len(path) < len(best)) {
+			best, bestDoor, bestDist = path, di, dist
+		}
+	}
+	return best, bestDoor
+}
+
+// PathTo finds the active hero's route to p over explored squares, avoiding
+// known traps if possible (otherwise jumping them). Known closed doors
+// between explored squares count as passable (moveTo opens them).
 func (c *Controller) PathTo(p Pos) []Pos {
 	g := c.G
 	h := g.CurrentHero()
-	if h == nil {
+	if h == nil || !g.Dungeon.In(p) {
 		return nil
 	}
 	d := g.Dungeon
 	if !g.Revealed[d.Idx(p)] && !h.Effects.PassRock {
 		return nil
 	}
-	mk := func(traps bool) func(a, b Pos) bool {
+	mk := func(traps, doors bool) func(a, b Pos) bool {
 		return func(a, b Pos) bool {
 			if !g.Revealed[d.Idx(b)] && !h.Effects.PassRock {
 				return false
 			}
 			if !g.HeroCanStep(a, b, h.Effects.PassRock) {
-				return false
+				di := d.DoorBetween(a, b)
+				if !doors || di < 0 || !g.DoorKnown(di) || g.SquareBlocked(b) {
+					return false
+				}
 			}
 			if m := g.MonsterAt(b); m != nil && m.Revealed && !h.Effects.VeilOfMist {
 				return false
@@ -395,10 +509,12 @@ func (c *Controller) PathTo(p Pos) []Pos {
 		}
 	}
 	goal := func(q Pos) bool { return q == p }
-	if path := g.FindPath(h.Pos, goal, mk(false)); path != nil {
-		return path
+	for _, opt := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+		if path := g.FindPath(h.Pos, goal, mk(opt[0], opt[1])); path != nil {
+			return path
+		}
 	}
-	return g.FindPath(h.Pos, goal, mk(true))
+	return nil
 }
 
 func (c *Controller) zargonClick(p Pos) error {
@@ -514,7 +630,13 @@ func (c *Controller) Highlights() []render.Highlight {
 	}
 	if c.Hover != nil {
 		if c.Mode == ModeNormal && g.Turn.Move != rules.MoveDone && !g.Turn.Ended {
-			for _, p := range c.PathTo(*c.Hover) {
+			path, _ := c.plan(*c.Hover)
+			// Only the part the hero can walk this turn (before the roll
+			// the movement is not known yet).
+			if g.Turn.Move == rules.MoveInProgress && len(path) > g.Turn.MoveLeft {
+				path = path[:g.Turn.MoveLeft]
+			}
+			for _, p := range path {
 				add(p, render.HLPath)
 			}
 		}

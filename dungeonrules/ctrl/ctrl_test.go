@@ -149,3 +149,132 @@ func TestSceneUsesKnownTiles(t *testing.T) {
 		}
 	}
 }
+
+// Clicking an unexplored square behind a closed door walks to the door,
+// opens it and continues into the unexplored area.
+func TestClickIntoUnexploredThroughDoor(t *testing.T) {
+	for seed := uint64(1); seed <= 30; seed++ {
+		c, err := New(rules.GameConfig{Seed: seed, Dungeon: dungeon.DefaultConfig(), Rules: rules.DefaultRules()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, d := c.G, c.G.Dungeon
+		h := g.CurrentHero()
+		for di, dr := range d.Doors {
+			if g.Doors[di].Open || !g.DoorKnown(di) {
+				continue
+			}
+			inside, outside := dr.A, dr.B
+			if !g.Revealed[d.Idx(inside)] {
+				inside, outside = outside, inside
+			}
+			if !g.Revealed[d.Idx(inside)] || g.Revealed[d.Idx(outside)] {
+				continue
+			}
+			// A target one more step beyond the door, still unexplored.
+			var target *Pos
+			for _, o := range dungeon.Dirs {
+				q := outside.Add(o)
+				if q != inside && d.In(q) && !g.Revealed[d.Idx(q)] && d.StaticWalkable(outside, q) && g.MonsterAt(q) == nil && g.TrapAt(q) < 0 && g.MonsterAt(outside) == nil && g.TrapAt(outside) < 0 {
+					target = &q
+					break
+				}
+			}
+			if target == nil {
+				continue
+			}
+			if path, door := c.plan(*target); path == nil || door != di {
+				continue
+			}
+			if err := c.Press("roll"); err != nil {
+				t.Fatal(err)
+			}
+			g.Turn.MoveLeft = 30 // enough to get anywhere in the start area
+			if err := c.Click(*target); err != nil {
+				t.Fatal(err)
+			}
+			if !g.Doors[di].Open {
+				t.Fatalf("seed %d: door %d not opened (%s)", seed, di, c.Msg)
+			}
+			if h.Pos != *target && g.MonsterAt(*target) == nil {
+				// A monster revealed behind the door may stop the hero.
+				if m := g.MonsterAt(outside); m == nil {
+					t.Fatalf("seed %d: hero at %v, want %v (%s)", seed, h.Pos, *target, c.Msg)
+				}
+			}
+			return
+		}
+	}
+	t.Skip("no suitable door found")
+}
+
+// A click into the unexplored area is planned from known facts only: the
+// route uses explored squares and ends at a known, closed door; hidden
+// squares and undiscovered secret doors are never used.
+func TestPlanUsesOnlyKnownSquaresAndDoors(t *testing.T) {
+	for seed := uint64(1); seed <= 10; seed++ {
+		c, err := New(rules.GameConfig{Seed: seed, Dungeon: dungeon.DefaultConfig(), Rules: rules.DefaultRules()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, d := c.G, c.G.Dungeon
+		for i := range d.Squares {
+			p := d.PosOf(i)
+			if g.Revealed[i] {
+				continue
+			}
+			path, door := c.plan(p)
+			if path == nil {
+				continue
+			}
+			for _, q := range path {
+				if !g.Revealed[d.Idx(q)] {
+					t.Fatalf("seed %d: plan to %v steps on unexplored %v", seed, p, q)
+				}
+			}
+			if door < 0 || !g.DoorKnown(door) || g.Doors[door].Open {
+				t.Fatalf("seed %d: plan to %v ends at door %d (known %v)", seed, p, door, door >= 0 && g.DoorKnown(door))
+			}
+			end := g.CurrentHero().Pos
+			if len(path) > 0 {
+				end = path[len(path)-1]
+			}
+			if dr := d.Doors[door]; end != dr.A && end != dr.B {
+				t.Fatalf("seed %d: plan to %v does not end at door %d", seed, p, door)
+			}
+		}
+	}
+}
+
+// The path preview stops where the hero's movement for this turn ends.
+func TestPathHighlightLimitedToMoveLeft(t *testing.T) {
+	c := newCtrl(t, false)
+	g := c.G
+	if err := c.Press("roll"); err != nil {
+		t.Fatal(err)
+	}
+	h := g.CurrentHero()
+	// The farthest explored square with a known route.
+	var far Pos
+	n := 0
+	for i := range g.Dungeon.Squares {
+		p := g.Dungeon.PosOf(i)
+		if path, _ := c.plan(p); len(path) > n {
+			far, n = p, len(path)
+		}
+	}
+	if n < 3 {
+		t.Skip("no long path")
+	}
+	g.Turn.MoveLeft = 2
+	c.Hover = &far
+	count := 0
+	for _, hl := range c.Highlights() {
+		if hl.Kind == render.HLPath {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("hero %s: %d path squares highlighted, want 2 (path %d)", h.Name, count, n)
+	}
+}

@@ -13,11 +13,16 @@
 // generated as placeholders on start; replace any file with real artwork of
 // the same name. -regen rewrites all placeholders.
 //
+// The board fills the window; a game HUD (hud.go) floats over it with an
+// icon action bar, hero card, party portraits, quest goal and log.
+//
 // Mouse: left click on the map acts (move / attack / open door / spell
-// target), wheel zooms, right- or middle-drag pans. Keys (when the command
-// box is not focused): R roll, E end turn, A auto, V Zargon view, Q/W turn
-// the view, H low walls, L lighting, C/F centre on the hero, Esc cancel,
-// Tab/Enter command box.
+// target), wheel zooms, right- or middle-drag pans. Every HUD button has a
+// tooltip and a hotkey: R roll, T attack, S spells, F search, Z rest,
+// D defend, P potions, O open door, G pick up, X leave, A auto, E end turn,
+// N new quest / continue, 1-9 pick from an open popup; view: Q/W turn,
+// H walls, L light, V Zargon view, C follow hero, J log; Esc cancels,
+// Tab/Enter opens the command box.
 package main
 
 import (
@@ -32,19 +37,11 @@ import (
 
 	"dungeonrules/ctrl"
 	"dungeonrules/dungeon"
-	"dungeonrules/rules"
 	"dungeonrules/ui"
-)
-
-const (
-	panelW  = 340
-	bottomH = 200
-	btnH    = 22
 )
 
 var (
 	colBG     = color.RGBA{8, 8, 12, 255}
-	colPanel  = color.RGBA{28, 28, 38, 255}
 	colText   = color.RGBA{230, 230, 230, 255}
 	colDim    = color.RGBA{150, 150, 160, 255}
 	colBtn    = color.RGBA{60, 64, 90, 255}
@@ -71,6 +68,8 @@ type app struct {
 	cmd      string
 	cmdFocus bool
 	history  []string
+
+	h hudState
 }
 
 func main() {
@@ -90,6 +89,7 @@ func main() {
 	execCmds := flag.String("exec", "", "quest commands to run at start, separated by ';' (e.g. \"auto;auto;roll\")")
 	shot := flag.String("shot", "", "save a screenshot (PNG) after a few frames and exit (smoke test)")
 	hover := flag.String("hover", "", "with -shot: pretend the mouse hovers square X,Y")
+	popup := flag.String("popup", "", "with -shot: open an action bar popup (spells, search, potions)")
 	flag.Parse()
 
 	if *regen {
@@ -143,6 +143,7 @@ func main() {
 	if *low {
 		a.v.wallH = wallLow
 	}
+	a.h.popup = *popup
 	var fakeHover *dungeon.Pos
 	if *hover != "" {
 		var p dungeon.Pos
@@ -172,8 +173,7 @@ func main() {
 			a.anim.step(dt)
 			a.updateCamera(dt)
 			a.drawBoard()
-			a.drawPanel()
-			a.drawBottom()
+			a.drawHUD()
 		} else {
 			a.menu(u.View())
 		}
@@ -214,7 +214,7 @@ func (a *app) syncQuest() {
 // ------------------------------------------------------------------ camera
 
 func (a *app) boardView() rl.Rectangle {
-	return rl.NewRectangle(0, 0, float32(rl.GetScreenWidth()-panelW), float32(rl.GetScreenHeight()-bottomH))
+	return rl.NewRectangle(0, 0, float32(rl.GetScreenWidth()), float32(rl.GetScreenHeight()))
 }
 
 func (a *app) camera() rl.Camera2D {
@@ -270,8 +270,7 @@ func (a *app) updateCamera(dt float64) {
 
 func (a *app) input() {
 	mouse := rl.GetMousePosition()
-	view := a.boardView()
-	onBoard := rl.CheckCollisionPointRec(mouse, view)
+	onBoard := rl.CheckCollisionPointRec(mouse, a.boardView()) && !a.overHUD(mouse)
 
 	// Zoom about the mouse, pan by dragging.
 	if wheel := rl.GetMouseWheelMove(); wheel != 0 && onBoard {
@@ -308,27 +307,20 @@ func (a *app) input() {
 		}
 	}
 
-	if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
+	// A click on the board acts, or only closes an open popup. Clicks on
+	// the HUD are handled while it is drawn.
+	if rl.IsMouseButtonPressed(rl.MouseButtonLeft) && onBoard {
+		a.h.boardClick = true
+		a.cmdFocus = false
 		switch {
-		case onBoard && a.c.Hover != nil:
-			a.cmdFocus = false
+		case a.h.popup != "":
+			a.h.popup = ""
+		case a.c.Hover != nil:
 			_ = a.c.Click(*a.c.Hover)
-		case rl.CheckCollisionPointRec(mouse, a.cmdRect()):
-			a.cmdFocus = true
-		default:
-			a.cmdFocus = false
-			for i, b := range a.c.Buttons() {
-				if b.Enabled && rl.CheckCollisionPointRec(mouse, a.btnRect(i)) {
-					_ = a.c.Press(b.ID)
-					if b.ID == "new" {
-						a.resetQuestView()
-					}
-				}
-			}
 		}
 	}
 
-	// Keyboard.
+	// Command box.
 	if a.cmdFocus {
 		for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
 			if ch >= 32 && ch < 127 {
@@ -347,6 +339,7 @@ func (a *app) input() {
 				}
 			}
 			a.cmd = ""
+			a.cmdFocus = false
 		}
 		if rl.IsKeyPressed(rl.KeyUp) && len(a.history) > 0 {
 			a.cmd = a.history[len(a.history)-1]
@@ -358,34 +351,48 @@ func (a *app) input() {
 	}
 	for rl.GetCharPressed() > 0 { // drain
 	}
+
 	switch {
 	case rl.IsKeyPressed(rl.KeyTab), rl.IsKeyPressed(rl.KeyEnter):
 		a.cmdFocus = true
+		return
 	case rl.IsKeyPressed(rl.KeyEscape):
-		a.c.Mode = ctrl.ModeNormal
-		a.c.Msg = "Cancelled."
-	case rl.IsKeyPressed(rl.KeyR):
-		a.pressIfEnabled("roll")
-	case rl.IsKeyPressed(rl.KeyE):
-		a.pressIfEnabled("end_turn")
-	case rl.IsKeyPressed(rl.KeyA):
-		a.pressIfEnabled("auto")
-	case rl.IsKeyPressed(rl.KeyV):
-		a.pressIfEnabled("view")
-	case rl.IsKeyPressed(rl.KeyQ):
-		a.v.rot = (a.v.rot + 3) & 3
-	case rl.IsKeyPressed(rl.KeyW):
-		a.v.rot = (a.v.rot + 1) & 3
-	case rl.IsKeyPressed(rl.KeyH):
-		if a.v.wallH == wallFull {
-			a.v.wallH = wallLow
-		} else {
-			a.v.wallH = wallFull
+		if a.h.popup != "" {
+			a.h.popup = ""
+		} else if a.c.Mode != ctrl.ModeNormal {
+			a.cancel()
 		}
-	case rl.IsKeyPressed(rl.KeyL):
-		a.noLight = !a.noLight
-	case rl.IsKeyPressed(rl.KeyC), rl.IsKeyPressed(rl.KeyF):
-		a.follow = true
+		return
+	}
+
+	// Number keys pick from the open popup.
+	ss := a.slots()
+	if a.h.popup != "" {
+		for _, s := range ss {
+			if s.id != "grp:"+a.h.popup {
+				continue
+			}
+			for i, b := range popupItems(s) {
+				if i < 9 && rl.IsKeyPressed(rl.KeyOne+int32(i)) && b.Enabled {
+					a.press(b.ID)
+					return
+				}
+			}
+		}
+	}
+	for _, s := range ss {
+		if keyPressed(s.key) {
+			a.activate(s)
+			return
+		}
+	}
+	for k, id := range map[int32]string{
+		rl.KeyQ: "rot_left", rl.KeyW: "rot_right", rl.KeyH: "walls", rl.KeyL: "light",
+		rl.KeyC: "center", rl.KeyJ: "log", rl.KeyV: "view",
+	} {
+		if rl.IsKeyPressed(k) {
+			a.viewAction(id)
+		}
 	}
 }
 
@@ -393,14 +400,6 @@ func (a *app) input() {
 func (a *app) resetQuestView() {
 	a.c = nil
 	a.syncQuest()
-}
-
-func (a *app) pressIfEnabled(id string) {
-	for _, b := range a.c.Buttons() {
-		if b.ID == id && b.Enabled {
-			_ = a.c.Press(id)
-		}
-	}
 }
 
 // ------------------------------------------------------------------ board
@@ -449,7 +448,4 @@ func (a *app) drawBoard() {
 	a.ts.drawScene(a.sc)
 	rl.EndMode2D()
 	rl.EndScissorMode()
-	if g.Phase == rules.PhaseOver {
-		title("QUEST OVER: "+strings.ToUpper(string(g.Outcome)), 20, 16, 26, colWarn)
-	}
 }
